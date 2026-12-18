@@ -1,0 +1,751 @@
+name: Windows Server VNC session
+# Official GitHub Actions schema references:
+# https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax
+# https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows
+# https://docs.github.com/en/actions/reference/workflows-and-actions/contexts
+# https://docs.github.com/en/actions/reference/workflows-and-actions/expressions
+# Input types and defaults: workflow-syntax#onworkflow_dispatchinputsinput_idtype
+# concurrency: workflow-syntax#concurrency
+# permissions/env/defaults/steps: workflow-syntax#permissions, #env, #defaults, #jobsjob_idsteps
+on:
+  workflow_dispatch:
+    inputs:
+      run_minutes:
+        description: 'Session hold in minutes (1-300; empty or 0 uses the default 30).'
+        required: false
+        default: '30'
+        type: number
+      vnc_port:
+        description: 'Loopback RFB port for TightVNC (empty or 0 uses 5900).'
+        required: false
+        default: '5900'
+        type: number
+      web_port:
+        description: 'Loopback noVNC/websockify HTTP port (empty or 0 uses 6080).'
+        required: false
+        default: '6080'
+        type: number
+      audio_port:
+        description: 'Loopback raw-PCM audio relay port (empty or 0 uses 16001; used with VB-CABLE).'
+        required: false
+        default: '16001'
+        type: number
+      vnc_password:
+        description: 'Printable ASCII VNC password, maximum 8 characters; never logged.'
+        required: false
+        default: ''
+        type: string
+      enable_quick_tunnel:
+        description: 'Expose noVNC through a temporary Cloudflare Quick Tunnel.'
+        required: false
+        default: false
+        type: boolean
+      install_vbcable:
+        description: 'Install VB-CABLE and start the optional raw-PCM audio relay.'
+        required: false
+        default: false
+        type: boolean
+      deep_purge:
+        description: 'Remove only old per-user temp files and workflow-owned downloads.'
+        required: false
+        default: false
+        type: boolean
+      disable_telemetry:
+        description: 'Set AllowTelemetry=0 and disable DiagTrack when present.'
+        required: false
+        default: false
+        type: boolean
+      allow_no_auth_fallback:
+        description: 'Explicitly allow passwordless VNC when vnc_password is empty.'
+        required: false
+        default: false
+        type: boolean
+
+# A single pending session per workflow/ref; never cancel an active desktop.
+concurrency:
+  group: "${{ github.workflow }}-${{ github.ref }}"
+  cancel-in-progress: false
+
+# No repository contents or token permissions are needed by these run-only steps.
+permissions: {}
+
+# Static values only: no expressions, secrets context, or logical-or operators in this env map.
+env:
+  POWERSHELL_TELEMETRY_OPTOUT: '1'
+  PYTHONUNBUFFERED: '1'
+  VNC_SESSION_ROOT: 'C:\vnc-session'
+
+# Official defaults.run.shell syntax; no contexts are allowed in defaults.
+defaults:
+  run:
+    shell: pwsh
+
+jobs:
+  windows-vnc:
+    name: Windows Server 2025 VNC + noVNC
+    runs-on: windows-latest
+    timeout-minutes: 360
+    env:
+      RUN_MINUTES: "${{ inputs.run_minutes }}"
+      VNC_PORT: "${{ inputs.vnc_port }}"
+      WEB_PORT: "${{ inputs.web_port }}"
+      AUDIO_PORT: "${{ inputs.audio_port }}"
+      ENABLE_QUICK_TUNNEL: "${{ inputs.enable_quick_tunnel }}"
+      INSTALL_VBCABLE: "${{ inputs.install_vbcable }}"
+      DEEP_PURGE: "${{ inputs.deep_purge }}"
+      DISABLE_TELEMETRY: "${{ inputs.disable_telemetry }}"
+      ALLOW_NO_AUTH_FALLBACK: "${{ inputs.allow_no_auth_fallback }}"
+    steps:
+      - name: Validate inputs and write non-secret configuration
+        env:
+          # Dispatch inputs are passed through step env, then masked; no plaintext config is written.
+          VNC_PASSWORD: "${{ inputs.vnc_password }}"
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = [IO.Path]::GetFullPath($env:VNC_SESSION_ROOT)
+          $comparison = [System.StringComparison]::OrdinalIgnoreCase
+          $protectedRoots = @(
+            'C:\Windows',
+            'C:\ProgramData\chocolatey',
+            'C:\Program Files\Python',
+            'C:\Program Files (x86)\Python',
+            'C:\Python',
+            'C:\hostedtoolcache'
+          )
+          foreach ($protected in $protectedRoots) {
+            if ($root.StartsWith($protected, $comparison)) {
+              throw "Refusing to use protected path: $protected"
+            }
+          }
+
+          Write-Output "Input values: run_minutes=[$env:RUN_MINUTES] vnc_port=[$env:VNC_PORT] web_port=[$env:WEB_PORT] audio_port=[$env:AUDIO_PORT]"
+          function Read-IntInput {
+            param([string]$Raw, [string]$Name, [int]$DefaultValue, [int]$Minimum, [int]$Maximum)
+            $text = ([string]$Raw).Trim()
+            if ($text.Length -eq 0 -or $text -eq '0') {
+              Write-Warning "$Name was empty or zero; using default $DefaultValue."
+              return $DefaultValue
+            }
+            $value = 0
+            if (-not [int]::TryParse($text, [ref]$value)) {
+              throw "$Name must be an integer; received '$text'."
+            }
+            if ($value -lt $Minimum -or $value -gt $Maximum) {
+              throw "$Name value $value is outside the allowed range $Minimum-$Maximum."
+            }
+            return $value
+          }
+          function Read-BoolInput {
+            param([string]$Raw, [string]$Name)
+            $text = ([string]$Raw).Trim().ToLowerInvariant()
+            if ($text.Length -eq 0 -or $text -eq 'false' -or $text -eq '0') {
+              return $false
+            }
+            if ($text -eq 'true' -or $text -eq '1') {
+              return $true
+            }
+            throw "$Name must be true or false; received '$text'."
+          }
+          $runMinutes = Read-IntInput -Raw $env:RUN_MINUTES -Name 'run_minutes' -DefaultValue 30 -Minimum 1 -Maximum 300
+          $vncPort = Read-IntInput -Raw $env:VNC_PORT -Name 'vnc_port' -DefaultValue 5900 -Minimum 1 -Maximum 65535
+          $webPort = Read-IntInput -Raw $env:WEB_PORT -Name 'web_port' -DefaultValue 6080 -Minimum 1 -Maximum 65535
+          $audioPort = Read-IntInput -Raw $env:AUDIO_PORT -Name 'audio_port' -DefaultValue 16001 -Minimum 1 -Maximum 65535
+          $enableQuickTunnel = Read-BoolInput -Raw $env:ENABLE_QUICK_TUNNEL -Name 'enable_quick_tunnel'
+          $installVbcable = Read-BoolInput -Raw $env:INSTALL_VBCABLE -Name 'install_vbcable'
+          $deepPurge = Read-BoolInput -Raw $env:DEEP_PURGE -Name 'deep_purge'
+          $disableTelemetry = Read-BoolInput -Raw $env:DISABLE_TELEMETRY -Name 'disable_telemetry'
+          $allowNoAuth = Read-BoolInput -Raw $env:ALLOW_NO_AUTH_FALLBACK -Name 'allow_no_auth_fallback'
+          $ports = @($vncPort, $webPort, $audioPort)
+          if (($ports | Select-Object -Unique).Count -ne $ports.Count) {
+            throw 'VNC, web, and audio ports must be distinct.'
+          }
+          if ($ports -contains 5800) {
+            throw 'Port 5800 is reserved for the TightVNC HTTP listener; choose different VNC, web, and audio ports.'
+          }
+
+          $password = [string]$env:VNC_PASSWORD
+          $useAuth = $password.Length -gt 0
+          if (-not $useAuth -and -not $allowNoAuth) {
+            throw 'Set vnc_password or explicitly enable allow_no_auth_fallback.'
+          }
+          if ($password.Length -gt 8) {
+            throw 'VNC passwords are limited to 8 ASCII characters.'
+          }
+          if ($password.Length -gt 0 -and [regex]::IsMatch($password, '[^ -~]')) {
+            throw 'VNC password must contain printable ASCII characters only.'
+          }
+          if ($useAuth) {
+            Write-Output "::add-mask::$password"
+          }
+
+          New-Item -ItemType Directory -Path $root -Force | Out-Null
+          $config = [ordered]@{
+            Root = $root
+            RunMinutes = $runMinutes
+            VncPort = $vncPort
+            WebPort = $webPort
+            AudioPort = $audioPort
+            EnableQuickTunnel = $enableQuickTunnel
+            InstallVbcable = $installVbcable
+            AudioReady = $false
+            DeepPurge = $deepPurge
+            DisableTelemetry = $disableTelemetry
+            AllowNoAuthFallback = $allowNoAuth
+            UseAuthentication = $useAuth
+          }
+          $config | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $root 'config.json') -Encoding ascii
+          Write-Output "Validated run_minutes=$runMinutes vnc_port=$vncPort web_port=$webPort audio_port=$audioPort"
+          if ($useAuth) {
+            Write-Output 'VNC authentication enabled; password will only be written as a DES registry blob.'
+          } else {
+            Write-Warning 'Passwordless VNC was explicitly enabled; keep the tunnel/private network restricted.'
+          }
+
+      - name: Prepare isolated Python environment and verify pinned downloads
+        timeout-minutes: 20
+        run: |
+          $ErrorActionPreference = 'Stop'
+          [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+          $root = $env:VNC_SESSION_ROOT
+          $downloads = Join-Path $root 'downloads'
+          New-Item -ItemType Directory -Path $downloads -Force | Out-Null
+
+          function Download-Verified {
+            param([string]$Uri, [string]$Destination, [string]$ExpectedSha256)
+            Invoke-WebRequest -UseBasicParsing -Uri $Uri -OutFile $Destination
+            $actual = (Get-FileHash -LiteralPath $Destination -Algorithm SHA256).Hash
+            if ($actual -ne $ExpectedSha256) {
+              throw "SHA256 mismatch for $Destination."
+            }
+          }
+
+          Download-Verified -Uri 'https://www.tightvnc.com/download/2.8.91/tightvnc-2.8.91-gpl-setup-64bit.msi' -Destination (Join-Path $downloads 'tightvnc.msi') -ExpectedSha256 '1E62D0C6A61EA0CBE8427C1ED4A926E84C53B0DA85BF97056BD2261A88AC8BF8'
+          Download-Verified -Uri 'https://github.com/novnc/noVNC/archive/refs/tags/v1.7.0.zip' -Destination (Join-Path $downloads 'noVNC.zip') -ExpectedSha256 'D55E9CCE9A611294DF33C7200F32F35108652DE2D86A468BEBCFC6F2A1C9A196'
+          $config = Get-Content -LiteralPath (Join-Path $root 'config.json') -Raw | ConvertFrom-Json
+          if ([bool]::Parse([string]$config.EnableQuickTunnel)) {
+            Download-Verified -Uri 'https://github.com/cloudflare/cloudflared/releases/download/2026.12.2/cloudflared-windows-amd64.exe' -Destination (Join-Path $root 'cloudflared.exe') -ExpectedSha256 '6957105ACAF646BD45A85F651057BDE93738A7124DC41D6324F8ABFE530A7264'
+          }
+
+          # Create a new venv; never remove or modify the runner's active Python installation.
+          $venv = Join-Path $root 'venv'
+          if (Get-Command python -ErrorAction SilentlyContinue) {
+            & python -m venv $venv
+          } else {
+            & py -3 -m venv $venv
+          }
+          if ($LASTEXITCODE -ne 0) {
+            throw 'Unable to create the isolated Python virtual environment.'
+          }
+          $venvPython = Join-Path $venv 'Scripts\python.exe'
+          & $venvPython -m pip install --disable-pip-version-check --no-cache-dir websockify==0.12.0 pycryptodome==3.23.0 numpy==2.2.6 requests==2.32.5 jwcrypto==1.5.6 redis==5.2.1
+          if ($LASTEXITCODE -ne 0) {
+            throw 'Unable to install websockify and the VNC DES helper dependency.'
+          }
+
+          $extract = Join-Path $root 'novnc-extract'
+          New-Item -ItemType Directory -Path $extract -Force | Out-Null
+          Expand-Archive -LiteralPath (Join-Path $downloads 'noVNC.zip') -DestinationPath $extract -Force
+          $source = Get-ChildItem -Path $extract -Directory | Where-Object { Test-Path -LiteralPath (Join-Path $($_.FullName) 'vnc.html') } | Select-Object -First 1
+          if ($null -eq $source) {
+            throw 'The noVNC archive did not contain vnc.html.'
+          }
+          $web = Join-Path $root 'web'
+          New-Item -ItemType Directory -Path $web -Force | Out-Null
+          Copy-Item -Path (Join-Path $($source.FullName) '*') -Destination $web -Recurse -Force
+          if (-not (Test-Path -LiteralPath (Join-Path $web 'vnc.html'))) {
+            throw 'noVNC web root initialization failed.'
+          }
+          Write-Output 'Pinned downloads verified; isolated Python environment and noVNC web root are ready.'
+
+      - name: Materialize helper scripts without here-strings
+        env:
+          SERVICE_PS1_B64: 'cGFyYW0oCiAgICBbUGFyYW1ldGVyKE1hbmRhdG9yeSA9ICR0cnVlKV0KICAgIFtWYWxpZGF0ZVNldCgnd2Vic29ja2lmeScsICdjbG91ZGZsYXJlZCcsICdhdWRpbycsICd3YXRjaGRvZycpXQogICAgW3N0cmluZ10kTW9kZQopCgokRXJyb3JBY3Rpb25QcmVmZXJlbmNlID0gJ1N0b3AnCiRjb25maWdQYXRoID0gJ0M6XHZuYy1zZXNzaW9uXGNvbmZpZy5qc29uJwppZiAoLW5vdCAoVGVzdC1QYXRoIC1MaXRlcmFsUGF0aCAkY29uZmlnUGF0aCkpIHsKICAgIHRocm93ICJNaXNzaW5nIGNvbmZpZ3VyYXRpb246ICRjb25maWdQYXRoIgp9CiRjb25maWcgPSBHZXQtQ29udGVudCAtTGl0ZXJhbFBhdGggJGNvbmZpZ1BhdGggLVJhdyB8IENvbnZlcnRGcm9tLUpzb24KJHJvb3QgPSBbc3RyaW5nXSRjb25maWcuUm9vdAoKZnVuY3Rpb24gV3JpdGUtTG9nIHsKICAgIHBhcmFtKFtzdHJpbmddJE1lc3NhZ2UpCiAgICAkbGluZSA9ICd7MH0gezF9JyAtZiAoR2V0LURhdGUgLUZvcm1hdCAnbycpLCAkTWVzc2FnZQogICAgQWRkLUNvbnRlbnQgLUxpdGVyYWxQYXRoIChKb2luLVBhdGggJHJvb3QgJ3dhdGNoZG9nLmxvZycpIC1WYWx1ZSAkbGluZQp9CgpmdW5jdGlvbiBUZXN0LVRjcFBvcnQgewogICAgcGFyYW0oW2ludF0kUG9ydCkKICAgICRjbGllbnQgPSAkbnVsbAogICAgdHJ5IHsKICAgICAgICAkY2xpZW50ID0gW1N5c3RlbS5OZXQuU29ja2V0cy5UY3BDbGllbnRdOjpuZXcoKQogICAgICAgICRjbGllbnQuUmVjZWl2ZVRpbWVvdXQgPSAxNTAwCiAgICAgICAgJGNsaWVudC5TZW5kVGltZW91dCA9IDE1MDAKICAgICAgICAkY2xpZW50LkNvbm5lY3QoJzEyNy4wLjAuMScsICRQb3J0KQogICAgICAgIHJldHVybiAkdHJ1ZQogICAgfSBjYXRjaCB7CiAgICAgICAgcmV0dXJuICRmYWxzZQogICAgfSBmaW5hbGx5IHsKICAgICAgICBpZiAoJG51bGwgLW5lICRjbGllbnQpIHsKICAgICAgICAgICAgJGNsaWVudC5DbG9zZSgpCiAgICAgICAgfQogICAgfQp9CgpmdW5jdGlvbiBSZXN0YXJ0LVNlc3Npb25UYXNrIHsKICAgIHBhcmFtKFtzdHJpbmddJE5hbWUpCiAgICBTdG9wLVNjaGVkdWxlZFRhc2sgLVRhc2tOYW1lICROYW1lIC1FcnJvckFjdGlvbiBTaWxlbnRseUNvbnRpbnVlCiAgICBTdGFydC1TY2hlZHVsZWRUYXNrIC1UYXNrTmFtZSAkTmFtZSAtRXJyb3JBY3Rpb24gU2lsZW50bHlDb250aW51ZQp9Cgpzd2l0Y2ggKCRNb2RlKSB7CiAgICAnd2Vic29ja2lmeScgewogICAgICAgICR3ZWJTb2NraWZ5ID0gSm9pbi1QYXRoICRyb290ICd2ZW52XFNjcmlwdHNcd2Vic29ja2lmeS5leGUnCiAgICAgICAgJHdlYlJvb3QgPSBKb2luLVBhdGggJHJvb3QgJ3dlYicKICAgICAgICBpZiAoLW5vdCAoVGVzdC1QYXRoIC1MaXRlcmFsUGF0aCAkd2ViU29ja2lmeSkpIHsKICAgICAgICAgICAgdGhyb3cgIk1pc3Npbmcgd2Vic29ja2lmeSBsYXVuY2hlcjogJHdlYlNvY2tpZnkiCiAgICAgICAgfQogICAgICAgIGlmICgtbm90IChUZXN0LVBhdGggLUxpdGVyYWxQYXRoIChKb2luLVBhdGggJHdlYlJvb3QgJ3ZuYy5odG1sJykpKSB7CiAgICAgICAgICAgIHRocm93ICJNaXNzaW5nIG5vVk5DIHdlYiByb290OiAkd2ViUm9vdCIKICAgICAgICB9CiAgICAgICAgJiAkd2ViU29ja2lmeSAtLXdlYiAkd2ViUm9vdCAiMTI3LjAuMC4xOiQoJGNvbmZpZy5XZWJQb3J0KSIgIjEyNy4wLjAuMTokKCRjb25maWcuVm5jUG9ydCkiCiAgICAgICAgaWYgKCRudWxsIC1uZSAkTEFTVEVYSVRDT0RFKSB7CiAgICAgICAgICAgIGV4aXQgJExBU1RFWElUQ09ERQogICAgICAgIH0KICAgICAgICByZXR1cm4KICAgIH0KICAgICdjbG91ZGZsYXJlZCcgewogICAgICAgICRjbG91ZGZsYXJlZCA9IEpvaW4tUGF0aCAkcm9vdCAnY2xvdWRmbGFyZWQuZXhlJwogICAgICAgICRsb2cgPSBKb2luLVBhdGggJHJvb3QgJ2Nsb3VkZmxhcmVkLmxvZycKICAgICAgICBpZiAoLW5vdCAoVGVzdC1QYXRoIC1MaXRlcmFsUGF0aCAkY2xvdWRmbGFyZWQpKSB7CiAgICAgICAgICAgIHRocm93ICJNaXNzaW5nIGNsb3VkZmxhcmVkIGV4ZWN1dGFibGU6ICRjbG91ZGZsYXJlZCIKICAgICAgICB9CiAgICAgICAgJiAkY2xvdWRmbGFyZWQgdHVubmVsIC0tdXJsICJodHRwOi8vMTI3LjAuMC4xOiQoJGNvbmZpZy5XZWJQb3J0KSIgMj4mMSB8IFRlZS1PYmplY3QgLUZpbGVQYXRoICRsb2cgLUFwcGVuZAogICAgICAgIGlmICgkbnVsbCAtbmUgJExBU1RFWElUQ09ERSkgewogICAgICAgICAgICBleGl0ICRMQVNURVhJVENPREUKICAgICAgICB9CiAgICAgICAgcmV0dXJuCiAgICB9CiAgICAnYXVkaW8nIHsKICAgICAgICAkcHl0aG9uID0gSm9pbi1QYXRoICRyb290ICd2ZW52XFNjcmlwdHNccHl0aG9uLmV4ZScKICAgICAgICAkcmVsYXkgPSBKb2luLVBhdGggJHJvb3QgJ2F1ZGlvX3JlbGF5LnB5JwogICAgICAgICYgJHB5dGhvbiAkcmVsYXkgJGNvbmZpZy5BdWRpb1BvcnQKICAgICAgICBpZiAoJG51bGwgLW5lICRMQVNURVhJVENPREUpIHsKICAgICAgICAgICAgZXhpdCAkTEFTVEVYSVRDT0RFCiAgICAgICAgfQogICAgICAgIHJldHVybgogICAgfQogICAgJ3dhdGNoZG9nJyB7CiAgICAgICAgJHNlcnZpY2UgPSBHZXQtU2VydmljZSAtTmFtZSAndHZuc2VydmVyJyAtRXJyb3JBY3Rpb24gU2lsZW50bHlDb250aW51ZQogICAgICAgIGlmICgkbnVsbCAtZXEgJHNlcnZpY2UpIHsKICAgICAgICAgICAgV3JpdGUtTG9nICd0dm5zZXJ2ZXIgc2VydmljZSBpcyBtaXNzaW5nJwogICAgICAgIH0gZWxzZWlmICgkc2VydmljZS5TdGF0dXMgLW5lICdSdW5uaW5nJykgewogICAgICAgICAgICBXcml0ZS1Mb2cgJ1N0YXJ0aW5nIHR2bnNlcnZlcicKICAgICAgICAgICAgU3RhcnQtU2VydmljZSAtTmFtZSAndHZuc2VydmVyJyAtRXJyb3JBY3Rpb24gU2lsZW50bHlDb250aW51ZQogICAgICAgIH0KCiAgICAgICAgaWYgKC1ub3QgKFRlc3QtVGNwUG9ydCAtUG9ydCAkY29uZmlnLlZuY1BvcnQpKSB7CiAgICAgICAgICAgIFdyaXRlLUxvZyAiVk5DIHBvcnQgJCgkY29uZmlnLlZuY1BvcnQpIGlzIG5vdCBsaXN0ZW5pbmciCiAgICAgICAgICAgIGlmICgkbnVsbCAtbmUgJHNlcnZpY2UgLWFuZCAkc2VydmljZS5TdGF0dXMgLWVxICdSdW5uaW5nJykgewogICAgICAgICAgICAgICAgU3RvcC1TZXJ2aWNlIC1OYW1lICd0dm5zZXJ2ZXInIC1Gb3JjZSAtRXJyb3JBY3Rpb24gU2lsZW50bHlDb250aW51ZQogICAgICAgICAgICAgICAgU3RhcnQtU2VydmljZSAtTmFtZSAndHZuc2VydmVyJyAtRXJyb3JBY3Rpb24gU2lsZW50bHlDb250aW51ZQogICAgICAgICAgICB9CiAgICAgICAgfQoKICAgICAgICBpZiAoLW5vdCAoVGVzdC1UY3BQb3J0IC1Qb3J0ICRjb25maWcuV2ViUG9ydCkpIHsKICAgICAgICAgICAgV3JpdGUtTG9nICdSZXN0YXJ0aW5nIHdlYnNvY2tpZnknCiAgICAgICAgICAgIFJlc3RhcnQtU2Vzc2lvblRhc2sgLU5hbWUgJ1ZuY1Nlc3Npb24tV2ViU29ja2lmeScKICAgICAgICB9CgogICAgICAgICRjbG91ZGZsYXJlZFByb2Nlc3MgPSBHZXQtUHJvY2VzcyAtTmFtZSAnY2xvdWRmbGFyZWQnIC1FcnJvckFjdGlvbiBTaWxlbnRseUNvbnRpbnVlCiAgICAgICAgaWYgKFtib29sXTo6UGFyc2UoW3N0cmluZ10kY29uZmlnLkVuYWJsZVF1aWNrVHVubmVsKSAtYW5kICRudWxsIC1lcSAkY2xvdWRmbGFyZWRQcm9jZXNzKSB7CiAgICAgICAgICAgIFdyaXRlLUxvZyAnUmVzdGFydGluZyBxdWljayB0dW5uZWwnCiAgICAgICAgICAgIFJlc3RhcnQtU2Vzc2lvblRhc2sgLU5hbWUgJ1ZuY1Nlc3Npb24tUXVpY2tUdW5uZWwnCiAgICAgICAgfQoKICAgICAgICBpZiAoW2Jvb2xdOjpQYXJzZShbc3RyaW5nXSRjb25maWcuQXVkaW9SZWFkeSkgLWFuZCAtbm90IChUZXN0LVRjcFBvcnQgLVBvcnQgJGNvbmZpZy5BdWRpb1BvcnQpKSB7CiAgICAgICAgICAgIFdyaXRlLUxvZyAnUmVzdGFydGluZyBhdWRpbyByZWxheScKICAgICAgICAgICAgUmVzdGFydC1TZXNzaW9uVGFzayAtTmFtZSAnVm5jU2Vzc2lvbi1BdWRpb1JlbGF5JwogICAgICAgIH0KICAgICAgICByZXR1cm4KICAgIH0KfQo='
+          VNC_CRYPTO_PY_B64: 'aW1wb3J0IG9zCmZyb20gQ3J5cHRvLkNpcGhlciBpbXBvcnQgREVTCgpwYXNzd29yZCA9IG9zLmVudmlyb24uZ2V0KCJWTkNfUEFTU1dPUkQiLCAiIikKdHJ5OgogICAgcmF3ID0gcGFzc3dvcmQuZW5jb2RlKCJhc2NpaSIpCmV4Y2VwdCBVbmljb2RlRW5jb2RlRXJyb3I6CiAgICByYWlzZSBTeXN0ZW1FeGl0KCJWTkMgcGFzc3dvcmQgbXVzdCBjb250YWluIHByaW50YWJsZSBBU0NJSSBjaGFyYWN0ZXJzIG9ubHkiKQppZiBsZW4ocmF3KSA+IDg6CiAgICByYWlzZSBTeXN0ZW1FeGl0KCJWTkMgcGFzc3dvcmQgbXVzdCBiZSBhdCBtb3N0IDggQVNDSUkgY2hhcmFjdGVycyIpCmlmIGFueSh2YWx1ZSA8IDMyIG9yIHZhbHVlID4gMTI2IGZvciB2YWx1ZSBpbiByYXcpOgogICAgcmFpc2UgU3lzdGVtRXhpdCgiVk5DIHBhc3N3b3JkIG11c3QgY29udGFpbiBwcmludGFibGUgQVNDSUkgY2hhcmFjdGVycyBvbmx5IikKCnBhZGRlZCA9IHJhdy5sanVzdCg4LCBiIlwwIikKIyBWTkMncyB0cmFkaXRpb25hbCBERVMga2V5IHdpdGggdGhlIGJpdCBvcmRlciByZXZlcnNlZCBmb3IgZWFjaCBieXRlLgprZXkgPSBieXRlcygKICAgIGludChmInt2YWx1ZTowOGJ9Ils6Oi0xXSwgMikKICAgIGZvciB2YWx1ZSBpbiAoMHgxNywgMHg1MiwgMHg2QiwgMHgwNiwgMHgyMywgMHg0RSwgMHg1OCwgMHgwNykKKQpjaXBoZXIgPSBERVMubmV3KGtleSwgREVTLk1PREVfRUNCKQplbmNyeXB0ZWQgPSBjaXBoZXIuZW5jcnlwdChwYWRkZWQpCmlmIGNpcGhlci5kZWNyeXB0KGVuY3J5cHRlZCkgIT0gcGFkZGVkOgogICAgcmFpc2UgU3lzdGVtRXhpdCgiVk5DIERFUyByb3VuZC10cmlwIHZlcmlmaWNhdGlvbiBmYWlsZWQiKQpwcmludChlbmNyeXB0ZWQuaGV4KCkudXBwZXIoKSkK'
+          AUDIO_RELAY_PY_B64: 'aW1wb3J0IHNvY2tldAppbXBvcnQgc3lzCmltcG9ydCB0aW1lCgppbXBvcnQgc291bmRkZXZpY2UgYXMgc2QKCgpkZWYgY2FibGVfZGV2aWNlcygpOgogICAgcmV0dXJuIFsKICAgICAgICBkZXZpY2UKICAgICAgICBmb3IgZGV2aWNlIGluIHNkLnF1ZXJ5X2RldmljZXMoKQogICAgICAgIGlmICJDQUJMRSBPdXRwdXQiIGluIGRldmljZVsibmFtZSJdIGFuZCBkZXZpY2VbIm1heF9pbnB1dF9jaGFubmVscyJdID4gMAogICAgXQoKCnBvcnQgPSBpbnQoc3lzLmFyZ3ZbMV0pCmNoZWNrX29ubHkgPSBsZW4oc3lzLmFyZ3YpID4gMiBhbmQgc3lzLmFyZ3ZbMl0gPT0gIi0tY2hlY2siCmhvc3QgPSAiMTI3LjAuMC4xIgpkZXZpY2VzID0gY2FibGVfZGV2aWNlcygpCmlmIG5vdCBkZXZpY2VzOgogICAgcHJpbnQoIlZCLUNBQkxFIE91dHB1dCByZWNvcmRpbmcgZGV2aWNlIGlzIG5vdCBhdmFpbGFibGU7IHJlc3RhcnQgV2luZG93cyBhZnRlciBkcml2ZXIgaW5zdGFsbGF0aW9uLiIsIGZsdXNoPVRydWUpCiAgICByYWlzZSBTeXN0ZW1FeGl0KDIpCmlmIGNoZWNrX29ubHk6CiAgICBwcmludCgiVkItQ0FCTEUgcmVjb3JkaW5nIGRldmljZSBpcyByZWFkeTogJXMiICUgZGV2aWNlc1swXVsibmFtZSJdLCBmbHVzaD1UcnVlKQogICAgcmFpc2UgU3lzdGVtRXhpdCgwKQoKc3RyZWFtX29wdGlvbnMgPSB7CiAgICAic2FtcGxlcmF0ZSI6IDQ4MDAwLAogICAgImJsb2Nrc2l6ZSI6IDEwMjQsCiAgICAiZHR5cGUiOiAiaW50MTYiLAogICAgImNoYW5uZWxzIjogMiwKICAgICJkZXZpY2UiOiBkZXZpY2VzWzBdWyJpbmRleCJdLAp9Cgp3aXRoIHNvY2tldC5zb2NrZXQoc29ja2V0LkFGX0lORVQsIHNvY2tldC5TT0NLX1NUUkVBTSkgYXMgc2VydmVyOgogICAgc2VydmVyLnNldHNvY2tvcHQoc29ja2V0LlNPTF9TT0NLRVQsIHNvY2tldC5TT19SRVVTRUFERFIsIDEpCiAgICBzZXJ2ZXIuYmluZCgoaG9zdCwgcG9ydCkpCiAgICBzZXJ2ZXIubGlzdGVuKDEpCiAgICBwcmludCgiQXVkaW8gcmVsYXkgbGlzdGVuaW5nIG9uICVzOiVkIChyYXcgUENNLCA0OCBrSHogc3RlcmVvKSIgJSAoaG9zdCwgcG9ydCksIGZsdXNoPVRydWUpCiAgICB3aGlsZSBUcnVlOgogICAgICAgIGNvbm5lY3Rpb24sIF8gPSBzZXJ2ZXIuYWNjZXB0KCkKICAgICAgICB3aXRoIGNvbm5lY3Rpb246CiAgICAgICAgICAgIHRyeToKICAgICAgICAgICAgICAgIHdpdGggc2QuUmF3SW5wdXRTdHJlYW0oKipzdHJlYW1fb3B0aW9ucykgYXMgc3RyZWFtOgogICAgICAgICAgICAgICAgICAgIHdoaWxlIFRydWU6CiAgICAgICAgICAgICAgICAgICAgICAgIGRhdGEsIF8gPSBzdHJlYW0ucmVhZCgxMDI0KQogICAgICAgICAgICAgICAgICAgICAgICBwYXlsb2FkID0gZGF0YS50b2J5dGVzKCkgaWYgaGFzYXR0cihkYXRhLCAidG9ieXRlcyIpIGVsc2UgYnl0ZXMoZGF0YSkKICAgICAgICAgICAgICAgICAgICAgICAgY29ubmVjdGlvbi5zZW5kYWxsKHBheWxvYWQpCiAgICAgICAgICAgIGV4Y2VwdCAoQnJva2VuUGlwZUVycm9yLCBDb25uZWN0aW9uUmVzZXRFcnJvcik6CiAgICAgICAgICAgICAgICBjb250aW51ZQogICAgICAgICAgICBleGNlcHQgRXhjZXB0aW9uIGFzIGVycm9yOgogICAgICAgICAgICAgICAgcHJpbnQoIkF1ZGlvIGNhcHR1cmUgZXJyb3I6ICVzIiAlIGVycm9yLCBmbHVzaD1UcnVlKQogICAgICAgICAgICAgICAgdGltZS5zbGVlcCgyKQo='
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = $env:VNC_SESSION_ROOT
+          New-Item -ItemType Directory -Path $root -Force | Out-Null
+          $helpers = @{
+            'service.ps1' = $env:SERVICE_PS1_B64
+            'vnc_crypto.py' = $env:VNC_CRYPTO_PY_B64
+            'audio_relay.py' = $env:AUDIO_RELAY_PY_B64
+          }
+          foreach ($name in $helpers.Keys) {
+            $text = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($helpers[$name]))
+            Set-Content -LiteralPath (Join-Path $root $name) -Value $text -Encoding ascii -NoNewline
+          }
+          Write-Output 'Helper scripts written as ASCII/UTF-8-compatible files; no here-strings used.'
+
+      - name: Install pinned TightVNC server
+        timeout-minutes: 10
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = $env:VNC_SESSION_ROOT
+          $msi = Join-Path $root 'downloads\tightvnc.msi'
+          $actual = (Get-FileHash -LiteralPath $msi -Algorithm SHA256).Hash
+          if ($actual -ne '1E62D0C6A61EA0CBE8427C1ED4A926E84C53B0DA85BF97056BD2261A88AC8BF8') {
+            throw 'TightVNC MSI hash changed before installation.'
+          }
+          Get-Service -Name 'tvnserver' -ErrorAction SilentlyContinue | Stop-Service -Force -ErrorAction SilentlyContinue
+          & msiexec.exe /i $msi /qn /norestart ADDLOCAL=Server SERVER_REGISTER_AS_SERVICE=1 SERVER_ADD_FIREWALL_EXCEPTION=0 SET_USEVNCAUTHENTICATION=1 VALUE_OF_USEVNCAUTHENTICATION=0 SET_USECONTROLAUTHENTICATION=1 VALUE_OF_USECONTROLAUTHENTICATION=0 SET_LOOPBACKONLY=1 VALUE_OF_LOOPBACKONLY=1 SET_ALLOWLOOPBACK=1 VALUE_OF_ALLOWLOOPBACK=1
+          if ($LASTEXITCODE -notin @(0, 3010)) {
+            throw "TightVNC MSI installation failed with exit code $LASTEXITCODE."
+          }
+          $tvnserver = Get-ChildItem -Path @('C:\Program Files\TightVNC', 'C:\Program Files (x86)\TightVNC') -Filter 'tvnserver.exe' -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($null -eq $tvnserver) {
+            throw 'tvnserver.exe was not found in the TightVNC installation directory.'
+          }
+          if ($null -eq (Get-Service -Name 'tvnserver' -ErrorAction SilentlyContinue)) {
+            & $tvnserver.FullName -install
+            if ($LASTEXITCODE -ne 0) {
+              throw "TightVNC service registration failed with exit code $LASTEXITCODE."
+            }
+          }
+          if ($null -eq (Get-Service -Name 'tvnserver' -ErrorAction SilentlyContinue)) {
+            throw 'The tvnserver Windows service was not registered.'
+          }
+          Set-Service -Name 'tvnserver' -StartupType Manual
+          Set-Content -LiteralPath (Join-Path $root 'tvnserver.path') -Value $tvnserver.FullName -Encoding ascii
+          Write-Output "TightVNC installed: $($tvnserver.FullName)"
+
+      - name: Configure HKLM and HKCU TightVNC with DES password blobs
+        env:
+          VNC_PASSWORD: "${{ inputs.vnc_password }}"
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $password = [string]$env:VNC_PASSWORD
+          $root = $env:VNC_SESSION_ROOT
+          $config = Get-Content -LiteralPath (Join-Path $root 'config.json') -Raw | ConvertFrom-Json
+          $python = Join-Path $root 'venv\Scripts\python.exe'
+          $crypto = Join-Path $root 'vnc_crypto.py'
+          $encryptedHex = (& $python $crypto | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0) {
+            throw 'VNC DES encryption or round-trip verification failed.'
+          }
+          if ($encryptedHex.Length -ne 16) {
+            throw 'VNC DES helper returned an invalid encrypted password block.'
+          }
+          $encryptedBytes = [byte[]]::new(8)
+          for ($index = 0; $index -lt 8; $index++) {
+            $encryptedBytes[$index] = [Convert]::ToByte($encryptedHex.Substring($index * 2, 2), 16)
+          }
+          $useAuth = $password.Length -gt 0
+          $authValue = 0
+          if ($useAuth) {
+            $authValue = 1
+          }
+          Get-Service -Name 'tvnserver' -ErrorAction SilentlyContinue | Stop-Service -Force -ErrorAction SilentlyContinue
+          $registryPaths = @('HKLM:\Software\TightVNC\Server', 'HKCU:\Software\TightVNC\Server')
+          foreach ($path in $registryPaths) {
+            New-Item -Path $path -Force | Out-Null
+            $dwords = @{
+              RfbPort = [int]$config.VncPort
+              HttpPort = 5800
+              AcceptRfbConnections = 1
+              AcceptHttpConnections = 0
+              UseVncAuthentication = $authValue
+              UseControlAuthentication = $authValue
+              LoopbackOnly = 1
+              AllowLoopback = 1
+              DisconnectClients = 1
+              EnableFileTransfers = 0
+              RemoveWallpaper = 1
+            }
+            foreach ($name in $dwords.Keys) {
+              Set-ItemProperty -Path $path -Name $name -Value $dwords[$name] -Type DWord -Force
+            }
+            foreach ($name in @('Password', 'PasswordViewOnly', 'ControlPassword')) {
+              Set-ItemProperty -Path $path -Name $name -Value $encryptedBytes -Type Binary -Force
+            }
+          }
+          Write-Output 'TightVNC HKLM and HKCU settings written; plaintext password was not persisted.'
+
+      - name: Start TightVNC and verify RFB handshake
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = $env:VNC_SESSION_ROOT
+          $config = Get-Content -LiteralPath (Join-Path $root 'config.json') -Raw | ConvertFrom-Json
+          $service = Get-Service -Name 'tvnserver' -ErrorAction SilentlyContinue
+          if ($null -eq $service) {
+            throw 'Cannot start missing tvnserver service.'
+          }
+          if ($service.Status -eq 'Running') {
+            Stop-Service -Name 'tvnserver' -Force
+          }
+          Start-Service -Name 'tvnserver'
+          $rfbOk = $false
+          $banner = ''
+          $deadline = (Get-Date).AddSeconds(90)
+          while ((Get-Date) -lt $deadline) {
+            $client = $null
+            try {
+              $client = [System.Net.Sockets.TcpClient]::new()
+              $client.ReceiveTimeout = 3000
+              $client.Connect('127.0.0.1', [int]$config.VncPort)
+              $stream = $client.GetStream()
+              $buffer = [byte[]]::new(12)
+              $offset = 0
+              while ($offset -lt 12) {
+                $read = $stream.Read($buffer, $offset, 12 - $offset)
+                if ($read -eq 0) {
+                  break
+                }
+                $offset += $read
+              }
+              $banner = [Text.Encoding]::ASCII.GetString($buffer, 0, $offset)
+              if ($offset -eq 12 -and $banner.StartsWith('RFB ')) {
+                $rfbOk = $true
+                break
+              }
+            } catch {
+              Write-Verbose "RFB probe retry: $($_.Exception.Message)"
+            } finally {
+              if ($null -ne $client) {
+                $client.Close()
+              }
+            }
+            Start-Sleep -Seconds 2
+          }
+          if (-not $rfbOk) {
+            throw "RFB handshake failed on port $($config.VncPort)."
+          }
+          Write-Output "RFB handshake OK: $banner"
+
+      - name: Install optional VB-CABLE audio driver
+        if: ${{ inputs.install_vbcable == true }}
+        timeout-minutes: 10
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = $env:VNC_SESSION_ROOT
+          $configPath = Join-Path $root 'config.json'
+          $config = Get-Content -LiteralPath $configPath -Raw | ConvertFrom-Json
+          $config.AudioReady = $false
+          try {
+            $downloads = Join-Path $root 'downloads'
+            $archive = Join-Path $downloads 'VBCABLE_Driver_Pack46.zip'
+            Invoke-WebRequest -UseBasicParsing -Uri 'https://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack46.zip' -OutFile $archive
+            $actual = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash
+            if ($actual -ne 'BC44E8974191A5A2427D6C979E2DAB08DBB09925F3F435DFA2F0BA3E45B6EB90') {
+              throw 'VB-CABLE archive hash changed before installation.'
+            }
+            $extract = Join-Path $root 'vbcable'
+            New-Item -ItemType Directory -Path $extract -Force | Out-Null
+            Expand-Archive -LiteralPath $archive -DestinationPath $extract -Force
+            $setup = Get-ChildItem -Path $extract -Recurse -Filter 'VBCABLE_Setup_x64.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($null -eq $setup) {
+              $setup = Get-ChildItem -Path $extract -Recurse -Filter 'VBCABLE_Setup.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
+            }
+            if ($null -eq $setup) {
+              throw 'VB-CABLE setup executable was not found.'
+            }
+            $signature = Get-AuthenticodeSignature -FilePath $setup.FullName
+            if ($signature.Status -ne 'Valid') {
+              throw "VB-CABLE installer signature is not valid: $($signature.Status)."
+            }
+            $python = Join-Path $root 'venv\Scripts\python.exe'
+            & $python -m pip install --disable-pip-version-check --no-cache-dir sounddevice==0.5.6 cffi==1.17.1
+            if ($LASTEXITCODE -ne 0) {
+              throw 'Unable to install the optional audio relay dependencies.'
+            }
+            $setupDirectory = Split-Path -Parent $setup.FullName
+            Push-Location -LiteralPath $setupDirectory
+            try {
+              & $setup.FullName '-i' '-h'
+              $setupExitCode = $LASTEXITCODE
+            } finally {
+              Pop-Location
+            }
+            if ($setupExitCode -notin @(0, 3010)) {
+              throw "VB-CABLE installation failed with exit code $setupExitCode."
+            }
+            Write-Warning 'VB-CABLE may require a restart; this workflow deliberately does not reboot the runner.'
+            $relay = Join-Path $root 'audio_relay.py'
+            $audioCheck = ''
+            $audioDeadline = (Get-Date).AddSeconds(30)
+            while ((Get-Date) -lt $audioDeadline) {
+              $audioCheck = (& $python $relay $config.AudioPort --check 2>&1 | Out-String).Trim()
+              if ($LASTEXITCODE -eq 0) {
+                $config.AudioReady = $true
+                Write-Output "VB-CABLE audio readiness: $audioCheck"
+                break
+              }
+              Start-Sleep -Seconds 2
+            }
+            if (-not [bool]::Parse([string]$config.AudioReady)) {
+              Write-Warning "VB-CABLE audio is unavailable without a restart: $audioCheck"
+            }
+          } catch {
+            $config.AudioReady = $false
+            Write-Warning "VB-CABLE audio setup was skipped; continuing without audio: $($_.Exception.Message)"
+          }
+          $config | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $configPath -Encoding ascii
+
+      - name: Create Scheduled Tasks services and watchdog
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = $env:VNC_SESSION_ROOT
+          $config = Get-Content -LiteralPath (Join-Path $root 'config.json') -Raw | ConvertFrom-Json
+          $taskNames = @('VncSession-WebSockify', 'VncSession-Watchdog')
+          if ([bool]::Parse([string]$config.EnableQuickTunnel)) {
+            $taskNames += 'VncSession-QuickTunnel'
+          }
+          if ([bool]::Parse([string]$config.AudioReady)) {
+            $taskNames += 'VncSession-AudioRelay'
+          }
+          foreach ($name in $taskNames) {
+            Stop-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue
+            Unregister-ScheduledTask -TaskName $name -Confirm:$false -ErrorAction SilentlyContinue
+          }
+
+          function New-SessionTask {
+            param([string]$Name, [string]$Mode, [string]$TriggerKind)
+            $script = Join-Path $root 'service.ps1'
+            $arguments = '-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "' + $script + '" -Mode ' + $Mode
+            $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $arguments
+            $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+            if ($TriggerKind -eq 'Watchdog') {
+              $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 1) -RepetitionDuration (New-TimeSpan -Days 1)
+            } else {
+              $trigger = New-ScheduledTaskTrigger -AtStartup
+            }
+            $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -MultipleInstances IgnoreNew
+            Register-ScheduledTask -TaskName $Name -Action $action -Principal $principal -Trigger $trigger -Settings $settings -Force | Out-Null
+            Start-ScheduledTask -TaskName $Name -ErrorAction Stop
+          }
+
+          New-SessionTask -Name 'VncSession-WebSockify' -Mode 'websockify' -TriggerKind 'Service'
+          if ([bool]::Parse([string]$config.EnableQuickTunnel)) {
+            New-SessionTask -Name 'VncSession-QuickTunnel' -Mode 'cloudflared' -TriggerKind 'Service'
+          }
+          if ([bool]::Parse([string]$config.AudioReady)) {
+            try {
+              New-SessionTask -Name 'VncSession-AudioRelay' -Mode 'audio' -TriggerKind 'Service'
+            } catch {
+              $config.AudioReady = $false
+              Stop-ScheduledTask -TaskName 'VncSession-AudioRelay' -ErrorAction SilentlyContinue
+              Unregister-ScheduledTask -TaskName 'VncSession-AudioRelay' -Confirm:$false -ErrorAction SilentlyContinue
+              Write-Warning "Optional audio task could not be started; continuing without audio: $($_.Exception.Message)"
+            }
+          }
+          New-SessionTask -Name 'VncSession-Watchdog' -Mode 'watchdog' -TriggerKind 'Watchdog'
+          $config | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $root 'config.json') -Encoding ascii
+          Write-Output 'Scheduled Tasks services and one-minute watchdog started.'
+
+      - name: Verify noVNC and publish session URLs
+        timeout-minutes: 5
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = $env:VNC_SESSION_ROOT
+          $config = Get-Content -LiteralPath (Join-Path $root 'config.json') -Raw | ConvertFrom-Json
+          $webUrl = "http://127.0.0.1:$($config.WebPort)/vnc.html"
+          $webOk = $false
+          $deadline = (Get-Date).AddSeconds(90)
+          while ((Get-Date) -lt $deadline) {
+            try {
+              $response = Invoke-WebRequest -UseBasicParsing -Uri $webUrl -TimeoutSec 5
+              if ($response.StatusCode -eq 200) {
+                $webOk = $true
+                break
+              }
+            } catch {
+              Write-Verbose "noVNC probe retry: $($_.Exception.Message)"
+            }
+            Start-Sleep -Seconds 2
+          }
+          if (-not $webOk) {
+            throw 'noVNC did not return HTTP 200 on the websockify port.'
+          }
+
+          if ([bool]::Parse([string]$config.InstallVbcable)) {
+            if ([bool]::Parse([string]$config.AudioReady)) {
+              $audioOk = $false
+              $audioDeadline = (Get-Date).AddSeconds(30)
+              while ((Get-Date) -lt $audioDeadline) {
+                $audioClient = $null
+                try {
+                  $audioClient = [System.Net.Sockets.TcpClient]::new()
+                  $audioClient.ReceiveTimeout = 2000
+                  $audioClient.Connect('127.0.0.1', [int]$config.AudioPort)
+                  $audioOk = $true
+                  break
+                } catch {
+                  Start-Sleep -Seconds 2
+                } finally {
+                  if ($null -ne $audioClient) {
+                    $audioClient.Close()
+                  }
+                }
+              }
+              if (-not $audioOk) {
+                throw 'The optional audio relay is not listening on its configured port.'
+              }
+            } else {
+              Write-Warning 'Audio relay skipped because VB-CABLE requires a restart on this runner.'
+            }
+          }
+
+          $localUrl = "http://127.0.0.1:$($config.WebPort)/vnc.html?host=127.0.0.1&port=$($config.WebPort)&path=websockify&autoconnect=true"
+          $lines = @(
+            "Local noVNC URL: $localUrl",
+            "VNC endpoint (loopback only): 127.0.0.1:$($config.VncPort)"
+          )
+          if ([bool]::Parse([string]$config.EnableQuickTunnel)) {
+            $tunnelUrl = $null
+            $tunnelDeadline = (Get-Date).AddSeconds(120)
+            while ((Get-Date) -lt $tunnelDeadline) {
+              $logPath = Join-Path $root 'cloudflared.log'
+              if (Test-Path -LiteralPath $logPath) {
+                try {
+                  $log = Get-Content -LiteralPath $logPath -Raw
+                  $match = [regex]::Match($log, 'https://[a-z0-9-]+\.trycloudflare\.com')
+                  if ($match.Success) {
+                    $tunnelUrl = $match.Value
+                    break
+                  }
+                } catch {
+                  Write-Verbose 'Quick Tunnel log is temporarily unavailable.'
+                }
+              }
+              Start-Sleep -Seconds 2
+            }
+            if ($null -eq $tunnelUrl) {
+              throw 'Cloudflare Quick Tunnel did not publish a trycloudflare.com URL.'
+            }
+            $publicUrl = "$tunnelUrl/vnc.html?autoconnect=true"
+            $lines += "Quick Tunnel noVNC URL: $publicUrl"
+            $lines += 'Quick Tunnel is temporary and accessible to anyone with its URL.'
+          } else {
+            $lines += 'Quick Tunnel disabled; use a secure port forward for remote access.'
+          }
+          if ([bool]::Parse([string]$config.InstallVbcable)) {
+            if ([bool]::Parse([string]$config.AudioReady)) {
+              $lines += "Audio relay (raw PCM, 48 kHz stereo): 127.0.0.1:$($config.AudioPort)"
+            } else {
+              $lines += 'Audio relay unavailable: VB-CABLE requires a Windows restart.'
+            }
+          }
+          if ($env:GITHUB_STEP_SUMMARY) {
+            foreach ($line in $lines) {
+              Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value $line
+            }
+          }
+          foreach ($line in $lines) {
+            Write-Output $line
+          }
+
+      - name: 'Optional safe C: temp cleanup'
+        if: ${{ inputs.deep_purge == true }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Assert-SafeCleanupPath {
+            param([string]$Path)
+            $full = [IO.Path]::GetFullPath($Path)
+            $comparison = [System.StringComparison]::OrdinalIgnoreCase
+            $protected = @(
+              'C:\Windows',
+              'C:\ProgramData\chocolatey',
+              'C:\Program Files\Python',
+              'C:\Program Files (x86)\Python',
+              'C:\Python',
+              'C:\hostedtoolcache',
+              [IO.Path]::GetFullPath((Join-Path $env:VNC_SESSION_ROOT 'venv'))
+            )
+            foreach ($item in $protected) {
+              if ($full -ieq $item -or $full.StartsWith($item + '\', $comparison)) {
+                throw "Protected cleanup path refused: $item"
+              }
+            }
+            if ($full -imatch '(?i)(^|[\\/])pythonw?\d*\.(exe|dll|pyd)$') {
+              throw 'Active Python executable or runtime file cleanup refused.'
+            }
+            if ($full -imatch '(?i)(^|[\\/])(python|python3|python\d+)([\\/]|$)') {
+              throw 'Python runtime directory cleanup refused.'
+            }
+            return $full
+          }
+          function Remove-OldTempFiles {
+            param([string]$Directory)
+            if (-not (Test-Path -LiteralPath $Directory)) {
+              return
+            }
+            $cutoff = (Get-Date).AddDays(-7)
+            Get-ChildItem -LiteralPath $Directory -File -ErrorAction SilentlyContinue | ForEach-Object {
+              $full = $null
+              try {
+                $full = Assert-SafeCleanupPath -Path $_.FullName
+              } catch {
+                Write-Verbose "Skipping protected cleanup path: $($_.FullName)"
+              }
+              if ($null -ne $full -and $_.LastWriteTime -lt $cutoff) {
+                try {
+                  Remove-Item -LiteralPath $full -Force -ErrorAction Stop
+                } catch {
+                  Write-Verbose "Skipping locked cleanup file: $full"
+                }
+              }
+            }
+          }
+          # Deliberately do not recurse into C:\Windows or C:\ProgramData\chocolatey.
+          $tempRoots = @(
+            (Join-Path $env:USERPROFILE 'AppData\Local\Temp'),
+            (Join-Path $env:USERPROFILE 'AppData\Roaming\Temp')
+          )
+          foreach ($directory in $tempRoots) {
+            Remove-OldTempFiles -Directory $directory
+          }
+          $ownCache = Join-Path $env:VNC_SESSION_ROOT 'downloads'
+          if (Test-Path -LiteralPath $ownCache) {
+            Get-ChildItem -LiteralPath $ownCache -File -ErrorAction SilentlyContinue | ForEach-Object {
+              try {
+                $full = Assert-SafeCleanupPath -Path $_.FullName
+                if ($_.LastWriteTime -lt (Get-Date).AddDays(-1)) {
+                  Remove-Item -LiteralPath $full -Force -ErrorAction Stop
+                }
+              } catch {
+                Write-Verbose "Skipping protected workflow cache path: $($_.FullName)"
+              }
+            }
+          }
+          Write-Output 'Deep purge limited to old per-user temp files and workflow-owned downloads; protected paths were not touched.'
+
+      - name: Optional telemetry hardening
+        if: ${{ inputs.disable_telemetry == true }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          try {
+            $policy = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection'
+            New-Item -Path $policy -Force | Out-Null
+            Set-ItemProperty -Path $policy -Name 'AllowTelemetry' -Value 0 -Type DWord -Force
+            $service = Get-Service -Name 'DiagTrack' -ErrorAction SilentlyContinue
+            if ($null -ne $service) {
+              Stop-Service -Name 'DiagTrack' -Force -ErrorAction SilentlyContinue
+              Set-Service -Name 'DiagTrack' -StartupType Disabled
+            }
+            Write-Output 'Telemetry policy set to 0; DiagTrack disabled when present.'
+          } catch {
+            Write-Warning "Telemetry hardening was not fully applied: $($_.Exception.Message)"
+          }
+
+      - name: Hold session for requested duration
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $config = Get-Content -LiteralPath (Join-Path $env:VNC_SESSION_ROOT 'config.json') -Raw | ConvertFrom-Json
+          $minutes = [int]$config.RunMinutes
+          $deadline = (Get-Date).AddMinutes($minutes)
+          Write-Output "Session hold started; Scheduled Tasks watchdog is active for $minutes minutes."
+          while ((Get-Date) -lt $deadline) {
+            Start-Sleep -Seconds 30
+          }
+          Write-Output 'Session hold complete.'
+
+      - name: Remove session tasks and stop services
+        if: ${{ always() }}
+        run: |
+          $ErrorActionPreference = 'Continue'
+          foreach ($name in @('VncSession-WebSockify', 'VncSession-QuickTunnel', 'VncSession-AudioRelay', 'VncSession-Watchdog')) {
+            Stop-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue
+            Unregister-ScheduledTask -TaskName $name -Confirm:$false -ErrorAction SilentlyContinue
+          }
+          Get-Service -Name 'tvnserver' -ErrorAction SilentlyContinue | Stop-Service -Force -ErrorAction SilentlyContinue
+          Write-Output 'Session tasks removed; TightVNC stopped. No protected directories or Python runtimes were deleted.'
